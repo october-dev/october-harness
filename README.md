@@ -444,10 +444,18 @@ The open harness should be enough to run, study, extend, and use as a reference 
 
 October welcomes fixes, documentation, new provider support, extensions, and improvements to its Bus-native behavior. Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before making changes.
 
+For a fresh checkout, use Node.js 22.19.0 or newer and npm 11.21.2.
+Install [fd 10.2.0](https://github.com/sharkdp/fd/releases/tag/v10.2.0) and
+make sure `fd --version` works on your PATH. The autocomplete tests need fd 9
+or newer; Ubuntu 22.04's `fd-find` package is too old, even if linked as `fd`.
+Also install [ripgrep](https://github.com/BurntSushi/ripgrep#installation) and
+[Rust via rustup](https://rustup.rs/) (the pi-env tests build their daemon).
+
 ```bash
 git clone https://github.com/october-dev/october-harness.git
 cd october-harness
-npm install --ignore-scripts
+npm install --global --ignore-scripts npm@11.21.2
+npm ci --ignore-scripts
 npm run hydrate:model-data
 npm run build:offline
 npm run check
