@@ -3,6 +3,9 @@ name: Sync Upstream Pi
 # Merges upstream Pi into the rolling automation/pi-sync branch and keeps one pull request for it: ready when
 # the merge is clean and validates, draft otherwise. The optional PI_SYNC_TOKEN secret (contents, pull requests
 # and workflows write) lets the sync carry upstream workflow changes and start CI on the pull request.
+#
+# Validation runs upstream code, so it has its own job with a read-only token. The publish job repeats the merge
+# on a fresh runner and receives from validation only the two merged revisions and the outcome.
 
 on:
   schedule:
@@ -10,19 +13,23 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
 
 concurrency:
   group: sync-upstream-pi
   cancel-in-progress: false
 
 jobs:
-  sync:
+  validate:
     if: github.repository == 'october-dev/october-harness'
     runs-on: ubuntu-latest
+    outputs:
+      proceed: ${{ steps.merge.outputs.proceed }}
+      base_sha: ${{ steps.merge.outputs.base_sha }}
+      upstream_sha: ${{ steps.merge.outputs.upstream_sha }}
+      validation: ${{ steps.validate.outcome }}
     steps:
-      # Validation runs upstream code, so no token is left in the git config.
       - name: Checkout October main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,11 +38,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # No dependency cache here: upstream code could write into what later runs restore.
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '24'
-          cache: npm
 
       - name: Merge upstream Pi
         id: merge
@@ -49,6 +56,8 @@ jobs:
           cp scripts/sync-upstream-pi.mjs "${RUNNER_TEMP}/"
           git remote add upstream https://github.com/earendil-works/pi.git
           git fetch --no-tags upstream main
+          echo "base_sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+          echo "upstream_sha=$(git rev-parse upstream/main)" >> "${GITHUB_OUTPUT}"
           node "${RUNNER_TEMP}/sync-upstream-pi.mjs" prepare
 
       - name: Install system dependencies
@@ -68,12 +77,51 @@ jobs:
           npm run check
           ./test.sh
 
+  publish:
+    needs: validate
+    if: needs.validate.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout the validated October revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.base_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+
+      - name: Merge upstream Pi
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HAS_SYNC_TOKEN: ${{ secrets.PI_SYNC_TOKEN != '' }}
+          BASE_SHA: ${{ needs.validate.outputs.base_sha }}
+          UPSTREAM_SHA: ${{ needs.validate.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          cp scripts/sync-upstream-pi.mjs "${RUNNER_TEMP}/"
+          git remote add upstream https://github.com/earendil-works/pi.git
+          git fetch --no-tags upstream main
+          # The revisions come from the job that ran upstream code; accept only commits of the two mains.
+          git merge-base --is-ancestor "${BASE_SHA}" origin/main
+          git merge-base --is-ancestor "${UPSTREAM_SHA}" upstream/main
+          git update-ref refs/remotes/upstream/main "${UPSTREAM_SHA}"
+          node "${RUNNER_TEMP}/sync-upstream-pi.mjs" prepare
+
       - name: Push sync branch and open or update its pull request
         if: steps.merge.outputs.proceed == 'true'
         env:
           GH_TOKEN: ${{ secrets.PI_SYNC_TOKEN || github.token }}
           GH_REPO: ${{ github.repository }}
-          VALIDATION: ${{ steps.validate.outcome }}
+          VALIDATION: ${{ needs.validate.outputs.validation }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail

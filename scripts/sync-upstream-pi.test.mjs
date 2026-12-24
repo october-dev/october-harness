@@ -127,13 +127,12 @@ test("does nothing when main already contains upstream", () => {
 test("opens a ready pull request for a clean merge, without the gate files", () => {
 	const upstreamSha = commit(upstream, { "new.txt": "upstream\n", ".github/workflows/pr-gate.yml": "changed\n" });
 	commitToMain({ ".github/workflows/pr-gate.yml": null });
-	const { calls, body } = sync({ edit: (cwd) => writeFileSync(join(cwd, "app.txt"), "reformatted\n") });
+	const { calls, body } = sync();
 
 	assert.equal(calls.length, 1);
 	assert.deepEqual(calls[0].slice(0, 6), ["pr", "create", "--base", "main", "--head", SYNC_BRANCH]);
 	assert.ok(!calls[0].includes("--draft"));
 	assert.equal(branchFile("new.txt"), "upstream");
-	assert.equal(branchFile("app.txt"), "reformatted");
 	assert.equal(git(origin, "ls-tree", "-r", "--name-only", SYNC_BRANCH, ".github/workflows/pr-gate.yml"), "");
 	assert.equal(git(origin, "rev-parse", `${SYNC_BRANCH}^2`), upstreamSha);
 	assert.equal(git(origin, "log", "-1", "--format=%ce", SYNC_BRANCH), BOT_EMAIL);
@@ -157,12 +156,9 @@ test("commits conflict markers and opens a draft listing the files", () => {
 	assert.match(body, /Not run because of the conflicts/);
 });
 
-test("opens a draft when validation fails and leaves its edits out", () => {
+test("opens a draft when validation fails", () => {
 	commit(upstream, { "new.txt": "upstream\n" });
-	const { calls, body } = sync({
-		validation: "failure",
-		edit: (cwd) => writeFileSync(join(cwd, "app.txt"), "half built\n"),
-	});
+	const { calls, body } = sync({ validation: "failure" });
 
 	assert.ok(calls[0].includes("--draft"));
 	assert.equal(branchFile("app.txt"), "base");

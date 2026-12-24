@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Merges upstream Pi into one rolling review branch and keeps its pull request current.
-// Used by .github/workflows/sync-upstream-pi.yml: `prepare` merges, the workflow validates, `publish` pushes.
+// Used by .github/workflows/sync-upstream-pi.yml: one job runs `prepare` and validates the merge; a second,
+// on a fresh runner, runs `prepare` again and `publish` pushes.
 // The workflow runs a copy from outside the checkout, so only Node built-ins may be imported.
 
 import { execFileSync } from "node:child_process";
@@ -194,8 +195,6 @@ export function buildPrBody({ upstreamSha, commits, conflicts, skippedWorkflows,
 /** Commit the prepared merge, push the sync branch and create or update its pull request. */
 export function publish({ cwd, gh, state, validation, runUrl, bodyFile }) {
 	const { upstreamSha, branchHead, conflicts } = state;
-	// A passing check may have reformatted or regenerated tracked files.
-	if (validation === "success") git(cwd, "add", "-u");
 	const title = `fix(coding-agent): sync upstream Pi ${upstreamSha.slice(0, 12)}`;
 	git(cwd, "-c", `user.name=${BOT_NAME}`, "-c", `user.email=${BOT_EMAIL}`, "commit", "-q", "--no-verify", "-m", title);
 	// The lease fails the push if anyone moved the branch since `prepare` read it.
