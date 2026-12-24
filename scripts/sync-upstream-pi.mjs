@@ -34,8 +34,8 @@ const CONFLICT_KINDS = {
 	UA: "added upstream",
 	DD: "deleted on both sides",
 };
-// GitHub rejects pull request bodies over 65536 characters.
-const MAX_BODY = 65_000;
+// GitHub rejects pull request bodies over 65536 code points.
+const MAX_BODY = 65_536;
 
 function git(cwd, ...args) {
 	return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }).trimEnd();
@@ -54,10 +54,17 @@ function isAncestor(cwd, ancestor, descendant) {
 	return succeeds(cwd, "merge-base", "--is-ancestor", ancestor, descendant);
 }
 
+/** List this repository's sync pull requests: the open one with its report, the others with only their head. */
 function listPullRequests(gh) {
-	const fields = "number,state,isDraft,headRefOid,isCrossRepository,body";
-	const output = gh(["pr", "list", "--head", SYNC_BRANCH, "--base", "main", "--state", "all", "--json", fields]);
-	return JSON.parse(output).filter((pr) => !pr.isCrossRepository);
+	// Forks can open pull requests from a branch of the same name; the owner filter leaves those out.
+	const endpoint = `repos/{owner}/{repo}/pulls?base=main&head={owner}:${SYNC_BRANCH}&state=all`;
+	const fields =
+		'.[] | if .state == "open" then {number,state:"OPEN",isDraft:.draft,body:(.body // "")} else {state:"CLOSED",headRefOid:.head.sha} end | @json';
+	const output = gh(["api", endpoint, "--paginate", "--jq", fields]);
+	return output
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => JSON.parse(line));
 }
 
 /** Return the sync branch head on origin, or "" when the branch does not exist. */
@@ -233,7 +240,8 @@ export function buildPrBody(report, log = console.log) {
 	const conflicts = report.conflicts.map(({ path, kind }) => `- \`${path}\`: ${kind}`);
 	const skipped = report.skippedWorkflows.map(({ status, path }) => `- ${status} \`${path}\``);
 	const full = renderBody(report, conflicts, skipped);
-	if (full.length <= MAX_BODY) return full;
+	// `length` counts UTF-16 units, never fewer than code points, so the exact count is only needed past the limit.
+	if (full.length <= MAX_BODY || [...full].length <= MAX_BODY) return full;
 
 	// Paths come from upstream: quoted, and with workflow commands off, so the log prints them as text.
 	const token = randomUUID();

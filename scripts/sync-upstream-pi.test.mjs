@@ -75,11 +75,22 @@ function commitToMain(files) {
 	git(directory, "push", "-q", "origin", "main");
 }
 
-/** One pull request that changes as `gh` writes to it. `failing` names the writes to reject. */
+/**
+ * One pull request that changes as `gh` writes to it, listed after the `closed` records. `failing` names the
+ * writes to reject.
+ */
 function fakeGithub() {
-	const state = { pr: undefined, calls: [], failing: new Set(), after: {} };
+	const state = { pr: undefined, closed: [], calls: [], failing: new Set(), after: {} };
 	state.gh = (args) => {
-		if (args[1] === "list") return JSON.stringify(state.pr ? [state.pr] : []);
+		if (args[0] === "api" && !args.includes("--method")) {
+			assert.equal(args[1], `repos/{owner}/{repo}/pulls?base=main&head={owner}:${SYNC_BRANCH}&state=all`);
+			assert.ok(args.includes("--paginate"));
+			// One JSON record per line, as the script's `--jq` filter prints them.
+			return [...state.closed, state.pr]
+				.filter(Boolean)
+				.map((pr) => JSON.stringify(pr))
+				.join("\n");
+		}
 		const write = args[0] === "api" ? "patch" : args.includes("--undo") ? "draft" : args[1];
 		state.calls.push(write);
 		if (state.failing.has(write)) throw new Error(`${write} rejected`);
@@ -90,7 +101,6 @@ function fakeGithub() {
 				state: "OPEN",
 				isDraft: args.includes("--draft"),
 				headRefOid: branchHead(),
-				isCrossRepository: false,
 				title: args[args.indexOf("--title") + 1],
 				body: bodyFile(),
 			};
@@ -229,6 +239,8 @@ test("rebuilds the open pull request for a newer upstream revision", () => {
 	commit(upstream, { "new.txt": "one\n" });
 	sync();
 	const ready = branchHead();
+	// A full page of earlier pull requests must not hide the open one.
+	github.closed = Array.from({ length: 30 }, () => ({ state: "CLOSED", headRefOid: "0".repeat(40) }));
 	const upstreamSha = commit(upstream, { "new.txt": "two\n" });
 	let headAtConversion;
 	github.after.draft = () => {
@@ -390,13 +402,26 @@ test("lists every file when the report fits", () => {
 	assert.deepEqual(logged, []);
 });
 
+test("lists every file up to GitHub's limit", () => {
+	const long = "x".repeat(200);
+	const conflicts = Array.from({ length: 277 }, (_, index) => ({
+		path: `${long}-${index}`,
+		kind: "modified on both sides",
+	}));
+	const { body, logged } = report(conflicts, []);
+
+	assert.equal(body.match(/^- `x/gm).length, 277);
+	assert.ok(body.length > 65_000 && body.length <= 65_536);
+	assert.deepEqual(logged, []);
+});
+
 test("shortens an oversized report and logs both lists in full", () => {
 	const long = "x".repeat(200);
 	const conflicts = Array.from({ length: 300 }, (_, index) => ({ path: `${long}-${index}`, kind: "added upstream" }));
 	const skipped = Array.from({ length: 200 }, (_, index) => ({ status: "M", path: `${long}\n::w-${index}` }));
 	const { body, logged } = report(conflicts, skipped);
 
-	assert.ok(body.length <= 65_000 && body.length > 64_000);
+	assert.ok(body.length <= 65_536 && body.length > 64_000);
 	assert.equal(body.match(/- and \d+ more; the workflow run log/g).length, 2);
 	assert.match(body, /pi-sync-state: commit=b{40} draft=true -->\n$/);
 	for (const [index, { path }] of conflicts.entries()) {
