@@ -14,6 +14,8 @@ export const BOT_NAME = "october-dev-bot";
 export const BOT_EMAIL = "204613038+october-dev-bot@users.noreply.github.com";
 const BRANCH_REF = `refs/heads/${SYNC_BRANCH}`;
 const WORKFLOWS = ".github/workflows";
+// Commit trailer on a sync commit that left upstream workflow changes out.
+const PRESERVED_TRAILER = "Upstream-Workflows-Preserved";
 // October has no contributor gate. Upstream Pi keeps these files and commits to APPROVED_CONTRIBUTORS on every
 // approval, so they are dropped instead of conflicting on paths October deleted on purpose.
 const GATE_FILES = [
@@ -65,13 +67,16 @@ function fetchSyncBranch(cwd) {
 }
 
 /** Return why the existing sync branch must be left alone, or undefined if it may be rebuilt. */
-function keepReason(cwd, branchHead, upstreamSha, pullRequests) {
+function keepReason(cwd, branchHead, upstreamSha, pullRequests, hasWorkflowToken) {
 	if (!branchHead || isAncestor(cwd, branchHead, "HEAD")) return undefined;
 	const open = pullRequests.find((pr) => pr.state === "OPEN");
 	if (git(cwd, "log", "-1", "--format=%ce", branchHead) !== BOT_EMAIL) {
 		if (!open && pullRequests.some((pr) => pr.headRefOid === branchHead)) return undefined;
 		return `${SYNC_BRANCH} ends in a commit the automation did not make. Merge it, or delete the branch, before upstream ${upstreamSha.slice(0, 12)} can be synced.`;
 	}
+	const trailer = `--format=%(trailers:key=${PRESERVED_TRAILER},valueonly)`;
+	// With the token now set, a commit that left workflow changes out is rebuilt to include them.
+	if (hasWorkflowToken && git(cwd, "log", "-1", trailer, branchHead).trim() === "true") return undefined;
 	if (open && isAncestor(cwd, upstreamSha, branchHead) && isAncestor(cwd, "HEAD", branchHead)) {
 		return `#${open.number} already contains upstream ${upstreamSha.slice(0, 12)} and the current main.`;
 	}
@@ -118,7 +123,7 @@ export function prepare({ cwd, gh, hasWorkflowToken }) {
 		return { proceed: false, reason: `main already contains upstream ${upstreamSha.slice(0, 12)}.` };
 	}
 	const branchHead = fetchSyncBranch(cwd);
-	const reason = keepReason(cwd, branchHead, upstreamSha, listPullRequests(gh));
+	const reason = keepReason(cwd, branchHead, upstreamSha, listPullRequests(gh), hasWorkflowToken);
 	if (reason) return { proceed: false, reason };
 
 	const commits = Number(git(cwd, "rev-list", "--count", `HEAD..${upstreamSha}`));
@@ -194,9 +199,20 @@ export function buildPrBody({ upstreamSha, commits, conflicts, skippedWorkflows,
 
 /** Commit the prepared merge, push the sync branch and create or update its pull request. */
 export function publish({ cwd, gh, state, validation, runUrl, bodyFile }) {
-	const { upstreamSha, branchHead, conflicts } = state;
+	const { upstreamSha, branchHead, conflicts, skippedWorkflows } = state;
 	const title = `fix(coding-agent): sync upstream Pi ${upstreamSha.slice(0, 12)}`;
-	git(cwd, "-c", `user.name=${BOT_NAME}`, "-c", `user.email=${BOT_EMAIL}`, "commit", "-q", "--no-verify", "-m", title);
+	const message = skippedWorkflows.length > 0 ? [title, `${PRESERVED_TRAILER}: true`] : [title];
+	git(
+		cwd,
+		"-c",
+		`user.name=${BOT_NAME}`,
+		"-c",
+		`user.email=${BOT_EMAIL}`,
+		"commit",
+		"-q",
+		"--no-verify",
+		...message.flatMap((paragraph) => ["-m", paragraph]),
+	);
 	// The lease fails the push if anyone moved the branch since `prepare` read it.
 	git(cwd, "push", `--force-with-lease=${BRANCH_REF}:${branchHead}`, "origin", `HEAD:${BRANCH_REF}`);
 

@@ -185,6 +185,20 @@ test("carries upstream workflow changes with the sync token", () => {
 	assert.doesNotMatch(body, /not included/);
 });
 
+test("rebuilds the open pull request once the sync token can carry the workflow changes left out", () => {
+	commit(upstream, { ".github/workflows/added.yml": "upstream\n" });
+	sync({ hasWorkflowToken: false });
+
+	const withoutToken = sync({ pullRequests: [openPr()], hasWorkflowToken: false });
+	assert.equal(withoutToken.state.proceed, false);
+
+	const { calls, body } = sync({ pullRequests: [openPr()] });
+	assert.deepEqual(calls[0].slice(0, 3), ["api", "--method", "PATCH"]);
+	assert.equal(branchFile(".github/workflows/added.yml"), "upstream");
+	assert.doesNotMatch(body, /not included/);
+	assert.equal(sync({ pullRequests: [openPr()] }).state.proceed, false);
+});
+
 test("rebuilds the open pull request for a newer upstream revision", () => {
 	commit(upstream, { "new.txt": "one\n" });
 	sync();
