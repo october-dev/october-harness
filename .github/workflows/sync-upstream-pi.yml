@@ -76,6 +76,8 @@ jobs:
           npm run build
           npm run check
           ./test.sh
+          # The publish job commits the merge without edits made here, so a rewritten file means it was not validated.
+          git diff --stat --exit-code
 
   publish:
     needs: validate

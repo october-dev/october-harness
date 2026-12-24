@@ -179,7 +179,7 @@ export function buildPrBody({ upstreamSha, commits, conflicts, skippedWorkflows,
 	lines.push("", "## Validation", "");
 	if (validation === "success") lines.push("Passed: `npm run build`, `npm run check`, `./test.sh`.");
 	else if (validation === "skipped") lines.push("Not run because of the conflicts.");
-	else lines.push("**Failed** (`npm ci`, `npm run build`, `npm run check` or `./test.sh`). See the workflow run.");
+	else lines.push("**Failed** (`npm ci`, `npm run build`, `npm run check` or `./test.sh`, or they rewrote tracked files). See the workflow run.");
 	if (runUrl) lines.push("", `Workflow run: ${runUrl}`);
 	if (skippedWorkflows.length > 0) {
 		lines.push(
