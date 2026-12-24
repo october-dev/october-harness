@@ -188,18 +188,15 @@ test("carries upstream workflow changes with the sync token", () => {
 test("rebuilds the open pull request for a newer upstream revision", () => {
 	commit(upstream, { "new.txt": "one\n" });
 	sync();
-	commit(upstream, { "new.txt": "two\n" });
+	const upstreamSha = commit(upstream, { "new.txt": "two\n" });
 	const { calls } = sync({ pullRequests: [openPr()], validation: "failure" });
 
 	assert.equal(branchFile("new.txt"), "two");
-	assert.deepEqual(
-		calls.map((args) => args.slice(0, 3)),
-		[
-			["pr", "edit", "7"],
-			["pr", "ready", "7"],
-		],
-	);
-	assert.equal(calls[1][3], "--undo");
+	assert.equal(calls.length, 2);
+	assert.deepEqual(calls[0].slice(0, 4), ["api", "--method", "PATCH", "repos/{owner}/{repo}/pulls/7"]);
+	assert.ok(calls[0].includes(`body=@${join(root, "body.md")}`));
+	assert.ok(calls[0].includes(`title=fix(coding-agent): sync upstream Pi ${upstreamSha.slice(0, 12)}`));
+	assert.deepEqual(calls[1], ["pr", "ready", "7", "--undo"]);
 });
 
 test("leaves an up-to-date pull request alone", () => {

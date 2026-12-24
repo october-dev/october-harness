@@ -209,7 +209,9 @@ export function publish({ cwd, gh, state, validation, runUrl, bodyFile }) {
 		return;
 	}
 	const number = String(open.number);
-	gh(["pr", "edit", number, "--title", title, "--body-file", bodyFile]);
+	// `gh pr edit` also queries Projects, which GITHUB_TOKEN may not read.
+	const endpoint = `repos/{owner}/{repo}/pulls/${number}`;
+	gh(["api", "--method", "PATCH", endpoint, "-f", `title=${title}`, "-F", `body=@${bodyFile}`, "--silent"]);
 	if (draft !== open.isDraft) gh(["pr", "ready", number, ...(draft ? ["--undo"] : [])]);
 }
 
