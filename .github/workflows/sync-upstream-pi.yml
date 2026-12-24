@@ -1,124 +1,150 @@
 name: Sync Upstream Pi
 
+# Merges upstream Pi into the rolling automation/pi-sync branch and keeps one pull request for it: ready when
+# the merge is clean and validates, draft otherwise.
+#
+# The repository setting "Allow GitHub Actions to create and approve pull requests" must be enabled.
+#
+# The optional PI_SYNC_TOKEN secret (contents, pull requests and workflows write) lets the sync carry upstream
+# workflow changes and start CI on the pull request. Risk: incoming workflows are then pushed to this repository
+# and can run, with access to its secrets, before anyone has reviewed them.
+#
+# Validation runs upstream code, so it has its own job with a read-only token. The publish job repeats the merge
+# on a fresh runner and receives from validation only the two merged revisions and the outcome.
+
 on:
   schedule:
     - cron: '31 5 * * 1'
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
 
 concurrency:
   group: sync-upstream-pi
   cancel-in-progress: false
 
 jobs:
-  sync:
+  token:
     if: github.repository == 'october-dev/october-harness'
     runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      present: ${{ steps.check.outputs.present }}
+    steps:
+      - name: Check for the sync token
+        id: check
+        env:
+          HAS_SYNC_TOKEN: ${{ secrets.PI_SYNC_TOKEN != '' }}
+        run: echo "present=${HAS_SYNC_TOKEN}" >> "${GITHUB_OUTPUT}"
+
+  validate:
+    needs: token
+    runs-on: ubuntu-latest
+    # Upstream code must neither read the Actions cache nor write what later runs restore.
+    cache-mode: none
+    outputs:
+      proceed: ${{ steps.merge.outputs.proceed }}
+      base_sha: ${{ steps.merge.outputs.base_sha }}
+      upstream_sha: ${{ steps.merge.outputs.upstream_sha }}
+      validation: ${{ steps.validate.outcome }}
     steps:
       - name: Checkout October main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # A manual run from another branch must not carry that branch into the sync.
+          ref: main
           fetch-depth: 0
-
-      - name: Fetch upstream Pi
-        id: upstream
-        run: |
-          set -euo pipefail
-          git remote add upstream https://github.com/earendil-works/pi.git
-          git fetch --no-tags upstream main
-          upstream_sha="$(git rev-parse upstream/main)"
-          echo "sha=${upstream_sha}" >> "${GITHUB_OUTPUT}"
-          echo "short=${upstream_sha:0:12}" >> "${GITHUB_OUTPUT}"
-          if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "changed=false" >> "${GITHUB_OUTPUT}"
-          else
-            echo "changed=true" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Merge upstream into a review branch
-        id: merge
-        if: steps.upstream.outputs.changed == 'true'
-        env:
-          SYNC_BRANCH: automation/pi-sync-${{ steps.upstream.outputs.short }}
-        run: |
-          set -euo pipefail
-          if git ls-remote --exit-code origin "refs/heads/${SYNC_BRANCH}" >/dev/null 2>&1; then
-            echo "Branch ${SYNC_BRANCH} already exists; an earlier run owns this upstream revision."
-            echo "proceed=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          echo "proceed=true" >> "${GITHUB_OUTPUT}"
-          git checkout -b "${SYNC_BRANCH}"
-          git config user.name october-dev-bot
-          git config user.email 204613038+october-dev-bot@users.noreply.github.com
-          git merge --no-commit --no-ff upstream/main || true
-          # October has no contributor gate. Upstream Pi keeps these files and
-          # commits to APPROVED_CONTRIBUTORS on every approval, so drop them
-          # here instead of conflicting on paths October deleted on purpose.
-          git rm -q --ignore-unmatch \
-            .github/APPROVED_CONTRIBUTORS \
-            .github/workflows/pr-gate.yml \
-            .github/workflows/issue-gate.yml \
-            .github/workflows/approve-contributor.yml
-          if ! git rev-parse -q --verify MERGE_HEAD >/dev/null || [ -n "$(git diff --name-only --diff-filter=U)" ]; then
-            echo "::error::Upstream merge needs manual conflict resolution."
-            git diff --name-only --diff-filter=U
-            exit 1
-          fi
+          persist-credentials: false
 
       - name: Setup Node.js
-        if: steps.merge.outputs.proceed == 'true'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '24'
-          cache: npm
+
+      - name: Merge upstream Pi
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The upstream remote would otherwise be taken as the repository to act on.
+          GH_REPO: ${{ github.repository }}
+          HAS_SYNC_TOKEN: ${{ needs.token.outputs.present }}
+        run: |
+          set -euo pipefail
+          cp scripts/sync-upstream-pi.mjs "${RUNNER_TEMP}/"
+          git remote add upstream https://github.com/earendil-works/pi.git
+          git fetch --no-tags upstream main
+          echo "base_sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+          echo "upstream_sha=$(git rev-parse upstream/main)" >> "${GITHUB_OUTPUT}"
+          node "${RUNNER_TEMP}/sync-upstream-pi.mjs" prepare
 
       - name: Install system dependencies
-        if: steps.merge.outputs.proceed == 'true'
+        if: steps.merge.outputs.validate == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev fd-find ripgrep
           sudo ln -s "$(which fdfind)" /usr/local/bin/fd
 
       - name: Validate merged source
-        if: steps.merge.outputs.proceed == 'true'
+        id: validate
+        if: steps.merge.outputs.validate == 'true'
+        continue-on-error: true
         run: |
           npm ci --ignore-scripts
           npm run build
           npm run check
           ./test.sh
+          # The publish job commits the merge without edits made here, so a rewritten file means it was not validated.
+          git diff --stat --exit-code
 
-      - name: Commit and push review branch
-        if: steps.merge.outputs.proceed == 'true'
-        env:
-          SYNC_BRANCH: automation/pi-sync-${{ steps.upstream.outputs.short }}
-          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
-        run: |
-          set -euo pipefail
-          git add -u
-          git commit -m "fix(coding-agent): sync upstream Pi ${UPSTREAM_SHA:0:12}"
-          git push origin "HEAD:refs/heads/${SYNC_BRANCH}"
+  publish:
+    needs: validate
+    if: needs.validate.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout the validated October revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.base_sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Open upstream sync pull request
-        if: steps.merge.outputs.proceed == 'true'
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+
+      - name: Merge upstream Pi
+        id: merge
         env:
           GH_TOKEN: ${{ github.token }}
-          SYNC_BRANCH: automation/pi-sync-${{ steps.upstream.outputs.short }}
-          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          GH_REPO: ${{ github.repository }}
+          HAS_SYNC_TOKEN: ${{ secrets.PI_SYNC_TOKEN != '' }}
+          BASE_SHA: ${{ needs.validate.outputs.base_sha }}
+          UPSTREAM_SHA: ${{ needs.validate.outputs.upstream_sha }}
         run: |
           set -euo pipefail
-          printf '%s\n' \
-            "Automated merge of earendil-works/pi@${UPSTREAM_SHA}." \
-            "" \
-            "Validation: npm run check; ./test.sh" \
-            "" \
-            "Review October-owned branding, multiplayer, Bus, and release integrations before merging." \
-            > "${RUNNER_TEMP}/pi-sync-pr.md"
-          gh pr create \
-            --base main \
-            --head "${SYNC_BRANCH}" \
-            --title "fix(coding-agent): sync upstream Pi ${UPSTREAM_SHA:0:12}" \
-            --body-file "${RUNNER_TEMP}/pi-sync-pr.md"
+          cp scripts/sync-upstream-pi.mjs "${RUNNER_TEMP}/"
+          git remote add upstream https://github.com/earendil-works/pi.git
+          git fetch --no-tags upstream main
+          # The revisions come from the job that ran upstream code; accept only commits of the two mains.
+          git merge-base --is-ancestor "${BASE_SHA}" origin/main
+          git merge-base --is-ancestor "${UPSTREAM_SHA}" upstream/main
+          git update-ref refs/remotes/upstream/main "${UPSTREAM_SHA}"
+          node "${RUNNER_TEMP}/sync-upstream-pi.mjs" prepare
+
+      - name: Push sync branch and open or update its pull request
+        if: steps.merge.outputs.proceed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PI_SYNC_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          VALIDATION: ${{ needs.validate.outputs.validation }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          node "${RUNNER_TEMP}/sync-upstream-pi.mjs" publish
