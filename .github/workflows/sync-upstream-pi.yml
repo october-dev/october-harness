@@ -1,8 +1,13 @@
 name: Sync Upstream Pi
 
 # Merges upstream Pi into the rolling automation/pi-sync branch and keeps one pull request for it: ready when
-# the merge is clean and validates, draft otherwise. The optional PI_SYNC_TOKEN secret (contents, pull requests
-# and workflows write) lets the sync carry upstream workflow changes and start CI on the pull request.
+# the merge is clean and validates, draft otherwise.
+#
+# The repository setting "Allow GitHub Actions to create and approve pull requests" must be enabled.
+#
+# The optional PI_SYNC_TOKEN secret (contents, pull requests and workflows write) lets the sync carry upstream
+# workflow changes and start CI on the pull request. Risk: incoming workflows are then pushed to this repository
+# and can run, with access to its secrets, before anyone has reviewed them.
 #
 # Validation runs upstream code, so it has its own job with a read-only token. The publish job repeats the merge
 # on a fresh runner and receives from validation only the two merged revisions and the outcome.
@@ -21,9 +26,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  validate:
+  token:
     if: github.repository == 'october-dev/october-harness'
     runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      present: ${{ steps.check.outputs.present }}
+    steps:
+      - name: Check for the sync token
+        id: check
+        env:
+          HAS_SYNC_TOKEN: ${{ secrets.PI_SYNC_TOKEN != '' }}
+        run: echo "present=${HAS_SYNC_TOKEN}" >> "${GITHUB_OUTPUT}"
+
+  validate:
+    needs: token
+    runs-on: ubuntu-latest
+    # Upstream code must neither read the Actions cache nor write what later runs restore.
+    cache-mode: none
     outputs:
       proceed: ${{ steps.merge.outputs.proceed }}
       base_sha: ${{ steps.merge.outputs.base_sha }}
@@ -38,7 +58,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # No dependency cache here: upstream code could write into what later runs restore.
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -50,7 +69,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # The upstream remote would otherwise be taken as the repository to act on.
           GH_REPO: ${{ github.repository }}
-          HAS_SYNC_TOKEN: ${{ secrets.PI_SYNC_TOKEN != '' }}
+          HAS_SYNC_TOKEN: ${{ needs.token.outputs.present }}
         run: |
           set -euo pipefail
           cp scripts/sync-upstream-pi.mjs "${RUNNER_TEMP}/"

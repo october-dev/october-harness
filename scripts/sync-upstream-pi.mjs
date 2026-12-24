@@ -5,6 +5,7 @@
 // The workflow runs a copy from outside the checkout, so only Node built-ins may be imported.
 
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -34,7 +35,7 @@ const CONFLICT_KINDS = {
 	DD: "deleted on both sides",
 };
 // GitHub rejects pull request bodies over 65536 characters.
-const MAX_LISTED = 200;
+const MAX_BODY = 65_000;
 
 function git(cwd, ...args) {
 	return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }).trimEnd();
@@ -54,16 +55,26 @@ function isAncestor(cwd, ancestor, descendant) {
 }
 
 function listPullRequests(gh) {
-	const fields = "number,state,isDraft,headRefOid,isCrossRepository";
+	const fields = "number,state,isDraft,headRefOid,isCrossRepository,body";
 	const output = gh(["pr", "list", "--head", SYNC_BRANCH, "--base", "main", "--state", "all", "--json", fields]);
 	return JSON.parse(output).filter((pr) => !pr.isCrossRepository);
 }
 
-/** Return the sync branch head on origin, fetched locally, or "" when the branch does not exist. */
-function fetchSyncBranch(cwd) {
-	const head = git(cwd, "ls-remote", "origin", BRANCH_REF).split("\t")[0];
-	if (head) git(cwd, "fetch", "--no-tags", "origin", BRANCH_REF);
-	return head;
+/** Return the sync branch head on origin, or "" when the branch does not exist. */
+function remoteBranchHead(cwd) {
+	return git(cwd, "ls-remote", "origin", BRANCH_REF).split("\t")[0];
+}
+
+function assertBranchAt(cwd, expected) {
+	const head = remoteBranchHead(cwd);
+	if (head !== expected) throw new Error(`${SYNC_BRANCH} moved from ${expected} to ${head || "nothing"}; stopping`);
+}
+
+/** Whether the report and review state of `pr` were fully published for the bot commit `head`. */
+function isPublished(pr, head) {
+	const marker = [...pr.body.matchAll(/<!-- pi-sync-state: commit=(\w+) draft=(true|false) -->/g)].at(-1);
+	// A pull request meant to be ready but still a draft had its promotion fail.
+	return marker?.[1] === head && (marker[2] === "true" || !pr.isDraft);
 }
 
 /** Return why the existing sync branch must be left alone, or undefined if it may be rebuilt. */
@@ -77,7 +88,8 @@ function keepReason(cwd, branchHead, upstreamSha, pullRequests, hasWorkflowToken
 	const trailer = `--format=%(trailers:key=${PRESERVED_TRAILER},valueonly)`;
 	// With the token now set, a commit that left workflow changes out is rebuilt to include them.
 	if (hasWorkflowToken && git(cwd, "log", "-1", trailer, branchHead).trim() === "true") return undefined;
-	if (open && isAncestor(cwd, upstreamSha, branchHead) && isAncestor(cwd, "HEAD", branchHead)) {
+	const current = isAncestor(cwd, upstreamSha, branchHead) && isAncestor(cwd, "HEAD", branchHead);
+	if (open && current && isPublished(open, branchHead)) {
 		return `#${open.number} already contains upstream ${upstreamSha.slice(0, 12)} and the current main.`;
 	}
 	return undefined;
@@ -122,7 +134,8 @@ export function prepare({ cwd, gh, hasWorkflowToken }) {
 	if (isAncestor(cwd, upstreamSha, "HEAD")) {
 		return { proceed: false, reason: `main already contains upstream ${upstreamSha.slice(0, 12)}.` };
 	}
-	const branchHead = fetchSyncBranch(cwd);
+	const branchHead = remoteBranchHead(cwd);
+	if (branchHead) git(cwd, "fetch", "--no-tags", "origin", BRANCH_REF);
 	const reason = keepReason(cwd, branchHead, upstreamSha, listPullRequests(gh), hasWorkflowToken);
 	if (reason) return { proceed: false, reason };
 
@@ -149,14 +162,22 @@ export function prepare({ cwd, gh, hasWorkflowToken }) {
 	return { proceed: true, upstreamSha, branchHead, commits, conflicts, skippedWorkflows, hasWorkflowToken };
 }
 
-function listed(items, format) {
-	const lines = items.slice(0, MAX_LISTED).map(format);
-	if (items.length > MAX_LISTED) lines.push(`- and ${items.length - MAX_LISTED} more`);
-	return lines;
+/** Return as many leading lines as fit in `budget` characters, newlines included. */
+function fitting(lines, budget) {
+	let used = 0;
+	const end = lines.findIndex((line) => {
+		used += line.length + 1;
+		return used > budget;
+	});
+	return end === -1 ? lines : lines.slice(0, end);
 }
 
-/** Render the pull request description. `validation` is "success", "failure" or "skipped". */
-export function buildPrBody({ upstreamSha, commits, conflicts, skippedWorkflows, hasWorkflowToken, validation, runUrl }) {
+function textLength(lines) {
+	return lines.reduce((total, line) => total + line.length + 1, 0);
+}
+
+function renderBody(report, conflictLines, skippedLines) {
+	const { upstreamSha, commits, conflicts, skippedWorkflows, hasWorkflowToken, validation, runUrl } = report;
 	const lines = [
 		`Automated merge of earendil-works/pi@${upstreamSha} (${commits} upstream commits).`,
 		"",
@@ -164,7 +185,7 @@ export function buildPrBody({ upstreamSha, commits, conflicts, skippedWorkflows,
 		"",
 		"Review October-owned branding, multiplayer, Bus, and release integrations before merging.",
 		"",
-		"Pushing your own commits to this branch stops the automation from rewriting it.",
+		"While this pull request is open, pushing your own commits to this branch stops the automation from rewriting it.",
 	];
 	if (conflicts.length > 0) {
 		lines.push(
@@ -173,13 +194,16 @@ export function buildPrBody({ upstreamSha, commits, conflicts, skippedWorkflows,
 			"",
 			"Conflict markers are committed. Resolve them on this branch before marking the pull request ready. Binary files keep October's version.",
 			"",
-			...listed(conflicts, ({ path, kind }) => `- \`${path}\`: ${kind}`),
+			...conflictLines,
 		);
 	}
 	lines.push("", "## Validation", "");
 	if (validation === "success") lines.push("Passed: `npm run build`, `npm run check`, `./test.sh`.");
 	else if (validation === "skipped") lines.push("Not run because of the conflicts.");
-	else lines.push("**Failed** (`npm ci`, `npm run build`, `npm run check` or `./test.sh`, or they rewrote tracked files). See the workflow run.");
+	else
+		lines.push(
+			"**Failed** (`npm ci`, `npm run build`, `npm run check` or `./test.sh`, or they rewrote tracked files). See the workflow run.",
+		);
 	if (runUrl) lines.push("", `Workflow run: ${runUrl}`);
 	if (skippedWorkflows.length > 0) {
 		lines.push(
@@ -188,13 +212,47 @@ export function buildPrBody({ upstreamSha, commits, conflicts, skippedWorkflows,
 			"",
 			`\`${WORKFLOWS}/\` is kept as on October's main because \`PI_SYNC_TOKEN\` is not set. Once this merges, later syncs will not offer these changes again, so port any that October needs:`,
 			"",
-			...listed(skippedWorkflows, ({ status, path }) => `- ${status} \`${path}\``),
+			...skippedLines,
 		);
 	}
 	if (!hasWorkflowToken) {
-		lines.push("", "Opened with `GITHUB_TOKEN`, so CI does not start by itself. Close and reopen to run it.");
+		lines.push(
+			"",
+			'Opened with `GITHUB_TOKEN`, so CI waits until someone with write access selects "Approve workflows to run".',
+		);
 	}
+	if (report.commit) lines.push("", `<!-- pi-sync-state: commit=${report.commit} draft=${report.draft} -->`);
 	return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Render the pull request description. `validation` is "success", "failure" or "skipped"; `commit` and `draft`
+ * describe the published state. Lists too long for GitHub are shortened and written in full to `log`.
+ */
+export function buildPrBody(report, log = console.log) {
+	const conflicts = report.conflicts.map(({ path, kind }) => `- \`${path}\`: ${kind}`);
+	const skipped = report.skippedWorkflows.map(({ status, path }) => `- ${status} \`${path}\``);
+	const full = renderBody(report, conflicts, skipped);
+	if (full.length <= MAX_BODY) return full;
+
+	// Paths come from upstream: quoted, and with workflow commands off, so the log prints them as text.
+	const token = randomUUID();
+	log(`::stop-commands::${token}`);
+	log(`All ${report.conflicts.length} conflicts:`);
+	for (const { path, kind } of report.conflicts) log(`- ${JSON.stringify(path)}: ${kind}`);
+	log(`All ${report.skippedWorkflows.length} upstream workflow changes not included:`);
+	for (const { status, path } of report.skippedWorkflows) log(`- ${status} ${JSON.stringify(path)}`);
+	log(`::${token}::`);
+
+	const omitted = (count) => `- and ${count} more; the workflow run log lists every file`;
+	const notices = [omitted(conflicts.length), omitted(skipped.length)];
+	const budget = MAX_BODY - renderBody(report, [], []).length - textLength(notices);
+	// Each list gets half, plus whatever the other one leaves unused.
+	const shownSkipped = fitting(skipped, Math.max(Math.floor(budget / 2), budget - textLength(conflicts)));
+	const shownConflicts = fitting(conflicts, budget - textLength(shownSkipped));
+	const shorten = (all, shown) =>
+		shown.length === all.length ? shown : [...shown, omitted(all.length - shown.length)];
+	return renderBody(report, shorten(conflicts, shownConflicts), shorten(skipped, shownSkipped));
 }
 
 /** Commit the prepared merge, push the sync branch and create or update its pull request. */
@@ -213,22 +271,32 @@ export function publish({ cwd, gh, state, validation, runUrl, bodyFile }) {
 		"--no-verify",
 		...message.flatMap((paragraph) => ["-m", paragraph]),
 	);
+	const commit = git(cwd, "rev-parse", "HEAD");
+	const draft = conflicts.length > 0 || validation !== "success";
+	const open = listPullRequests(gh).find((pr) => pr.state === "OPEN");
+	const number = open && String(open.number);
+	// A ready pull request must stop looking ready before unreviewable content reaches it.
+	if (open && draft && !open.isDraft) {
+		assertBranchAt(cwd, branchHead);
+		gh(["pr", "ready", number, "--undo"]);
+	}
 	// The lease fails the push if anyone moved the branch since `prepare` read it.
 	git(cwd, "push", `--force-with-lease=${BRANCH_REF}:${branchHead}`, "origin", `HEAD:${BRANCH_REF}`);
 
-	writeFileSync(bodyFile, buildPrBody({ ...state, validation, runUrl }));
-	const draft = conflicts.length > 0 || validation !== "success";
-	const open = listPullRequests(gh).find((pr) => pr.state === "OPEN");
+	writeFileSync(bodyFile, buildPrBody({ ...state, validation, runUrl, commit, draft }));
+	assertBranchAt(cwd, commit);
 	if (!open) {
 		const args = ["pr", "create", "--base", "main", "--head", SYNC_BRANCH, "--title", title, "--body-file", bodyFile];
 		gh(draft ? [...args, "--draft"] : args);
 		return;
 	}
-	const number = String(open.number);
 	// `gh pr edit` also queries Projects, which GITHUB_TOKEN may not read.
 	const endpoint = `repos/{owner}/{repo}/pulls/${number}`;
 	gh(["api", "--method", "PATCH", endpoint, "-f", `title=${title}`, "-F", `body=@${bodyFile}`, "--silent"]);
-	if (draft !== open.isDraft) gh(["pr", "ready", number, ...(draft ? ["--undo"] : [])]);
+	if (!draft && open.isDraft) {
+		assertBranchAt(cwd, commit);
+		gh(["pr", "ready", number]);
+	}
 }
 
 function runGh(args) {
